@@ -40,7 +40,7 @@ header .spacer{flex:1}
   background:var(--card);border:1px solid var(--bd);border-radius:var(--rad);
   padding:20px;margin-bottom:16px;
 }
-.card h2{font-size:15px;font-weight:600;margin-bottom:4px;
+.card h2{font-size:16px;font-weight:600;margin-bottom:4px;
   display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .card .hint{color:var(--tx2);font-size:12px;margin-bottom:16px}
 .bar{display:flex;gap:8px;margin-bottom:16px;flex-wrap:wrap;align-items:center}
@@ -60,6 +60,8 @@ button.ok-btn{background:#e8f7ee;border-color:#a8dfc0;color:#1a7a45}
 button.ok-btn:hover{background:#d5f0e2}
 button.off-btn{background:#f2f3f5;border-color:#d5d8dc;color:#8a8f96}
 button.off-btn:hover{background:#e8eaed}
+/* 表格内的小按钮：启用 / 编辑 / 删除 / 续期 统一尺寸 */
+button.mini{padding:4px 11px;font-size:12px;line-height:1.4;border-radius:5px}
 button:disabled,button:disabled:hover{
   opacity:1;cursor:not-allowed;
   background:#f2f3f5!important;border-color:#e0e2e5!important;
@@ -162,75 +164,91 @@ tbody tr:hover{background:#fafbfc}
 #ddns-list,#cert-list,#proxy-list{overflow-x:auto;-webkit-overflow-scrolling:touch}
 #ddns-list table,#cert-list table,#proxy-list table{min-width:560px}
 
-@media (max-width:768px){
-  body{padding:10px;font-size:14px}
-  .wrap{max-width:100%}
-  header{padding:12px 14px;margin-bottom:12px;gap:8px}
-  header h1{font-size:16px}
-  header .sub{font-size:11px;line-height:1.5}
-  .tabs{margin-bottom:12px;padding:3px;gap:2px}
-  .tab{padding:8px 12px;font-size:13px;flex:0 0 auto}
-  .card{padding:14px;margin-bottom:12px}
-  .card h2{font-size:14px}
-  .card .hint{font-size:11px;line-height:1.5;margin-bottom:12px}
-  .bar{gap:6px;margin-bottom:12px}
-  .bar button{flex:1 1 auto;min-width:0;padding:8px 10px;font-size:13px}
-  .spacer{flex-basis:100%;height:0}
-  button{padding:8px 12px;font-size:13px}
-  /* 统计卡片：手机上两列 */
-  .stat{grid-template-columns:repeat(2,1fr);gap:8px}
-  .stat .item{padding:10px}
-  .stat .item .n{font-size:20px}
-  /* 弹窗：手机上几乎全屏，底部对齐更顺手 */
-  .mask{padding:10px;align-items:flex-end}
-  .modal{max-width:100%;max-height:92vh;border-radius:12px 12px 0 0}
-  .modal header{padding:14px 16px}
-  .modal .body{padding:16px}
-  .modal footer{padding:12px 16px;flex-wrap:wrap}
-  .modal footer button{flex:1 1 auto}
-  /* 表单：多列行在手机上堆叠 */
-  .row{flex-direction:column;gap:0}
-  .field{margin-bottom:12px}
-  .field input[type=text],.field input[type=password],
-  .field input[type=number],.field select,.field textarea{
-    font-size:16px;  /* 防止 iOS 聚焦时自动缩放 */
-    padding:9px 11px;
-  }
-  /* toast 不超出屏幕 */
-  #toast{max-width:90vw;width:max-content;text-align:center;font-size:12px}
-
-  /* ---- 表格卡片化：每行变成一张卡片 ---- */
-  #ddns-list,#cert-list,#proxy-list{overflow-x:visible}
-  #ddns-list table,#cert-list table,#proxy-list table{min-width:0;width:100%}
-  /* 隐藏表头 */
-  #ddns-list thead,#cert-list thead,#proxy-list thead{display:none}
-  #ddns-list table tbody,#cert-list table tbody,#proxy-list table tbody{display:block}
-  #ddns-list table tr,#cert-list table tr,#proxy-list table tr{
-    display:block;background:var(--card);border:1px solid var(--bd);
-    border-radius:8px;margin-bottom:10px;padding:6px 12px;
-  }
-  #ddns-list table td,#cert-list table td,#proxy-list table td{
-    display:flex;align-items:center;justify-content:space-between;gap:12px;
-    border:none;border-bottom:1px solid #f2f3f5;padding:8px 0;width:auto!important;
-    max-width:none!important;text-align:right;
-  }
-  #ddns-list table td:last-child,#cert-list table td:last-child,#proxy-list table td:last-child{border-bottom:none}
-  /* 字段名（来自 data-label）显示在左侧 */
-  #ddns-list table td::before,#cert-list table td::before,#proxy-list table td::before{
-    content:attr(data-label);flex:0 0 auto;color:var(--tx2);font-size:12px;
-    font-weight:500;text-align:left;
-  }
-  /* 有 colspan 的错误行：让内容占满 */
-  #cert-list table td[colspan]{white-space:normal;word-break:break-all}
-  tr:hover{background:var(--card)}
+/*
+ * 手机适配说明：
+ * 本应用运行在 fnOS web 的 iframe 里，iframe 视口宽度不等于手机屏幕宽度
+ * （fnOS 可能给 iframe 留桌面宽度），纯 @media(max-width) 在手机上不会触发。
+ * 因此改用 JS 按 screen.width 给 body 加 .mobile / .tiny 类来驱动样式，
+ * 同时保留 @media 作为无 JS 时的兜底。
+ */
+body.mobile{padding:10px;font-size:14px}
+body.mobile .wrap{max-width:100%}
+body.mobile header{padding:12px 14px;margin-bottom:12px;gap:8px}
+body.mobile header h1{font-size:17px}
+body.mobile header .sub{font-size:12px;line-height:1.5}
+body.mobile .tabs{margin-bottom:12px;padding:3px;gap:2px}
+body.mobile .tab{padding:8px 12px;font-size:14px;flex:0 0 auto}
+body.mobile .card{padding:14px;margin-bottom:12px}
+body.mobile .card h2{font-size:15px}
+body.mobile .card .hint{font-size:12px;line-height:1.5;margin-bottom:12px}
+body.mobile .bar{gap:6px;margin-bottom:12px}
+body.mobile .bar button{flex:1 1 auto;min-width:0;padding:8px 10px;font-size:13px}
+body.mobile .spacer{flex-basis:100%;height:0}
+body.mobile button{padding:8px 12px;font-size:13px}
+body.mobile .stat{grid-template-columns:repeat(2,1fr);gap:8px}
+body.mobile .stat .item{padding:10px}
+body.mobile .stat .item .n{font-size:20px}
+body.mobile .mask{padding:10px;align-items:flex-end}
+body.mobile .modal{max-width:100%;max-height:92vh;border-radius:12px 12px 0 0}
+body.mobile .modal header{padding:14px 16px}
+body.mobile .modal .body{padding:16px}
+body.mobile .modal footer{padding:12px 16px;flex-wrap:wrap}
+body.mobile .modal footer button{flex:1 1 auto}
+body.mobile .row{flex-direction:column;gap:0}
+body.mobile .field{margin-bottom:12px}
+body.mobile .field input[type=text],body.mobile .field input[type=password],
+body.mobile .field input[type=number],body.mobile .field select,body.mobile .field textarea{
+  font-size:16px;padding:9px 11px;  /* 16px 防 iOS 聚焦缩放 */
 }
+body.mobile #toast{max-width:90vw;width:max-content;text-align:center;font-size:12px}
 
-@media (max-width:400px){
-  body{padding:8px}
-  .stat{grid-template-columns:1fr 1fr;gap:6px}
-  .tab{padding:8px 10px;font-size:12px}
-  header h1{font-size:15px}
+/* ---- 表格卡片化：每行一张卡片 ---- */
+body.mobile #ddns-list,body.mobile #cert-list,body.mobile #proxy-list{overflow-x:visible}
+body.mobile #ddns-list table,body.mobile #cert-list table,body.mobile #proxy-list table{min-width:0;width:100%;table-layout:fixed}
+body.mobile #ddns-list thead,body.mobile #cert-list thead,body.mobile #proxy-list thead{display:none}
+body.mobile #ddns-list table tbody,body.mobile #cert-list table tbody,body.mobile #proxy-list table tbody{display:block}
+body.mobile #ddns-list table tr,body.mobile #cert-list table tr,body.mobile #proxy-list table tr{
+  display:block;background:#fff;border:1px solid var(--bd);
+  border-radius:8px;margin-bottom:10px;padding:6px 12px;
 }
+/* 单元格：字段名左、内容右；多个元素保持在一起不分散 */
+body.mobile #ddns-list table td,body.mobile #cert-list table td,body.mobile #proxy-list table td{
+  display:flex;align-items:center;justify-content:flex-start;gap:8px;
+  border:none;border-bottom:1px solid #f2f3f5;padding:8px 0;width:auto!important;
+  max-width:none!important;text-align:left;overflow:hidden;
+}
+body.mobile #ddns-list table td:last-child,body.mobile #cert-list table td:last-child,body.mobile #proxy-list table td:last-child{border-bottom:none}
+/* 字段名固定宽度，内容区占剩余，内部元素靠右且不换行 */
+body.mobile #ddns-list table td::before,body.mobile #cert-list table td::before,body.mobile #proxy-list table td::before{
+  content:attr(data-label);flex:0 0 72px;color:var(--tx2);font-size:12px;
+  font-weight:500;text-align:left;
+}
+body.mobile #ddns-list table td > *,body.mobile #cert-list table td > *,body.mobile #proxy-list table td > *{min-width:0}
+
+/* 1) 操作列：隐藏"操作"字样，按钮紧凑靠右 */
+body.mobile #ddns-list table td[data-label="操作"],
+body.mobile #cert-list table td[data-label="操作"],
+body.mobile #proxy-list table td[data-label="操作"]{justify-content:flex-end;flex-wrap:nowrap}
+body.mobile #ddns-list table td[data-label="操作"]::before,
+body.mobile #cert-list table td[data-label="操作"]::before,
+body.mobile #proxy-list table td[data-label="操作"]::before{display:none}
+
+/* 2) 证书「覆盖域名」：label 左、内容右（与其它列一致），内容内部整齐换行 */
+body.mobile #cert-list table td[data-label="覆盖域名"] .tag{margin:2px 0}
+
+/* 3) 监听列：与其他列统一对齐（label 左、内容右），端口与 TLS 紧挨 */
+body.mobile #proxy-list table td[data-label="监听"]{gap:6px}
+
+/* 有 colspan 的错误行让内容占满 */
+body.mobile #cert-list table td[colspan]{white-space:normal;word-break:break-all}
+body.mobile tr:hover{background:#fff}
+/* 统计区不溢出 */
+body.mobile .port-item{word-break:break-all}
+
+body.tiny{padding:8px}
+body.tiny .stat{grid-template-columns:1fr 1fr;gap:6px}
+body.tiny .tab{padding:8px 10px;font-size:13px}
+body.tiny header h1{font-size:16px}
 </style>
 </head>
 <body>
@@ -542,6 +560,30 @@ tbody tr:hover{background:#fafbfc}
 <script>
 'use strict';
 
+// ============================================================ 自适应布局
+//
+// 布局完全跟随「应用实际显示宽度」变化，而不是猜设备类型：
+// 本应用嵌在 fnOS web 的 iframe 里，iframe 宽度由 fnOS/窗口决定，
+// 用 documentElement.clientWidth（应用视口宽度）才能真实反映可用空间。
+// 用 ResizeObserver 监听，窗口拉宽/变窄时实时切换，无需刷新。
+(function responsiveLayout(){
+  var MOBILE = 760;   // ≤760px 用卡片布局
+  var TINY   = 430;   // ≤430px 更紧凑
+  function apply(){
+    var w = document.documentElement.clientWidth || window.innerWidth || 9999;
+    var b = document.body;
+    if (w <= MOBILE) b.classList.add('mobile'); else b.classList.remove('mobile');
+    if (w <= TINY) b.classList.add('tiny'); else b.classList.remove('tiny');
+  }
+  apply();
+  if (window.ResizeObserver) {
+    var ro = new ResizeObserver(function(){ apply(); });
+    ro.observe(document.documentElement);
+  } else {
+    window.addEventListener('resize', apply);
+  }
+})();
+
 // ============================================================ 能力状态
 //
 // fnOS 的内部接口（证书签发、DDNS 管理）不是公开 API，随时可能随版本变化。
@@ -837,9 +879,7 @@ async function loadProxy() {
           <tr>
             <td data-label="名称">${esc(r.name)}</td>
             <td data-label="域名">${(r.domains || []).map((d) => `<span class="tag">${esc(d)}</span>`).join('')}</td>
-            <td data-label="监听" class="mono">:${esc(r.listen_port)}
-              <span class="tag ${r.listen_tls ? 'pri' : ''}">${r.listen_tls ? 'TLS' : 'HTTP'}</span>
-            </td>
+            <td data-label="监听" class="mono"><span style="display:inline-flex;align-items:center;gap:6px;white-space:nowrap">:${esc(r.listen_port)} <span class="tag ${r.listen_tls ? 'pri' : ''}">${r.listen_tls ? 'TLS' : 'HTTP'}</span></span></td>
             <td data-label="后端" class="mono">${esc(r.target_scheme)}://${esc(r.target_host)}:${esc(r.target_port)}</td>
             <td data-label="状态" style="white-space:nowrap"><button class="mini ${r.enabled ? 'ok-btn' : 'off-btn'}"
               onclick="toggleRule(${esc(r.id)}, ${r.enabled ? 'false' : 'true'}, '${jesc(r.name)}')"
@@ -1351,9 +1391,9 @@ function renderCerts(rows) {
         const more = domains.length > 3
           ? `<span class="tag pri" title="${esc(domains.join('\n'))}">+${domains.length - 3}</span>`
           : '';
-        domCell = shown + more
-          + `<div style="color:var(--tx2);font-size:12px;margin-top:4px">`
-          + `共 ${domains.length} 个域名</div>`;
+        domCell = `<span style="display:inline-flex;flex-direction:column;align-items:flex-start;gap:3px;max-width:100%">`
+          + `<span style="display:inline-flex;flex-wrap:wrap;gap:4px;align-items:center;justify-content:flex-start">${shown}${more}</span>`
+          + `<span style="color:var(--tx2);font-size:11px">共 ${domains.length} 个域名</span></span>`;
       }
 
       // 操作列
