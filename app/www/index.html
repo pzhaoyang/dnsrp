@@ -156,6 +156,81 @@ tbody tr:hover{background:#fafbfc}
 }
 .port-item .p{font-weight:600;font-size:15px}
 .port-item .d{font-size:12px;color:var(--tx2)}
+
+/* ============ 响应式：手机 / 窄屏适配 ============ */
+/* 表格容器：窄屏下允许横向滚动，不撑破页面 */
+#ddns-list,#cert-list,#proxy-list{overflow-x:auto;-webkit-overflow-scrolling:touch}
+#ddns-list table,#cert-list table,#proxy-list table{min-width:560px}
+
+@media (max-width:768px){
+  body{padding:10px;font-size:14px}
+  .wrap{max-width:100%}
+  header{padding:12px 14px;margin-bottom:12px;gap:8px}
+  header h1{font-size:16px}
+  header .sub{font-size:11px;line-height:1.5}
+  .tabs{margin-bottom:12px;padding:3px;gap:2px}
+  .tab{padding:8px 12px;font-size:13px;flex:0 0 auto}
+  .card{padding:14px;margin-bottom:12px}
+  .card h2{font-size:14px}
+  .card .hint{font-size:11px;line-height:1.5;margin-bottom:12px}
+  .bar{gap:6px;margin-bottom:12px}
+  .bar button{flex:1 1 auto;min-width:0;padding:8px 10px;font-size:13px}
+  .spacer{flex-basis:100%;height:0}
+  button{padding:8px 12px;font-size:13px}
+  /* 统计卡片：手机上两列 */
+  .stat{grid-template-columns:repeat(2,1fr);gap:8px}
+  .stat .item{padding:10px}
+  .stat .item .n{font-size:20px}
+  /* 弹窗：手机上几乎全屏，底部对齐更顺手 */
+  .mask{padding:10px;align-items:flex-end}
+  .modal{max-width:100%;max-height:92vh;border-radius:12px 12px 0 0}
+  .modal header{padding:14px 16px}
+  .modal .body{padding:16px}
+  .modal footer{padding:12px 16px;flex-wrap:wrap}
+  .modal footer button{flex:1 1 auto}
+  /* 表单：多列行在手机上堆叠 */
+  .row{flex-direction:column;gap:0}
+  .field{margin-bottom:12px}
+  .field input[type=text],.field input[type=password],
+  .field input[type=number],.field select,.field textarea{
+    font-size:16px;  /* 防止 iOS 聚焦时自动缩放 */
+    padding:9px 11px;
+  }
+  /* toast 不超出屏幕 */
+  #toast{max-width:90vw;width:max-content;text-align:center;font-size:12px}
+
+  /* ---- 表格卡片化：每行变成一张卡片 ---- */
+  #ddns-list,#cert-list,#proxy-list{overflow-x:visible}
+  #ddns-list table,#cert-list table,#proxy-list table{min-width:0;width:100%}
+  /* 隐藏表头 */
+  #ddns-list thead,#cert-list thead,#proxy-list thead{display:none}
+  #ddns-list table tbody,#cert-list table tbody,#proxy-list table tbody{display:block}
+  #ddns-list table tr,#cert-list table tr,#proxy-list table tr{
+    display:block;background:var(--card);border:1px solid var(--bd);
+    border-radius:8px;margin-bottom:10px;padding:6px 12px;
+  }
+  #ddns-list table td,#cert-list table td,#proxy-list table td{
+    display:flex;align-items:center;justify-content:space-between;gap:12px;
+    border:none;border-bottom:1px solid #f2f3f5;padding:8px 0;width:auto!important;
+    max-width:none!important;text-align:right;
+  }
+  #ddns-list table td:last-child,#cert-list table td:last-child,#proxy-list table td:last-child{border-bottom:none}
+  /* 字段名（来自 data-label）显示在左侧 */
+  #ddns-list table td::before,#cert-list table td::before,#proxy-list table td::before{
+    content:attr(data-label);flex:0 0 auto;color:var(--tx2);font-size:12px;
+    font-weight:500;text-align:left;
+  }
+  /* 有 colspan 的错误行：让内容占满 */
+  #cert-list table td[colspan]{white-space:normal;word-break:break-all}
+  tr:hover{background:var(--card)}
+}
+
+@media (max-width:400px){
+  body{padding:8px}
+  .stat{grid-template-columns:1fr 1fr;gap:6px}
+  .tab{padding:8px 10px;font-size:12px}
+  header h1{font-size:15px}
+}
 </style>
 </head>
 <body>
@@ -760,16 +835,16 @@ async function loadProxy() {
         <tbody>
         ${rows.map((r) => `
           <tr>
-            <td>${esc(r.name)}</td>
-            <td>${(r.domains || []).map((d) => `<span class="tag">${esc(d)}</span>`).join('')}</td>
-            <td class="mono">:${esc(r.listen_port)}
+            <td data-label="名称">${esc(r.name)}</td>
+            <td data-label="域名">${(r.domains || []).map((d) => `<span class="tag">${esc(d)}</span>`).join('')}</td>
+            <td data-label="监听" class="mono">:${esc(r.listen_port)}
               <span class="tag ${r.listen_tls ? 'pri' : ''}">${r.listen_tls ? 'TLS' : 'HTTP'}</span>
             </td>
-            <td class="mono">${esc(r.target_scheme)}://${esc(r.target_host)}:${esc(r.target_port)}</td>
-            <td style="white-space:nowrap"><button class="mini ${r.enabled ? 'ok-btn' : 'off-btn'}"
+            <td data-label="后端" class="mono">${esc(r.target_scheme)}://${esc(r.target_host)}:${esc(r.target_port)}</td>
+            <td data-label="状态" style="white-space:nowrap"><button class="mini ${r.enabled ? 'ok-btn' : 'off-btn'}"
               onclick="toggleRule(${esc(r.id)}, ${r.enabled ? 'false' : 'true'}, '${jesc(r.name)}')"
               title="点击${r.enabled ? '禁用' : '启用'}此规则">${r.enabled ? '启用' : '停用'}</button></td>
-            <td style="white-space:nowrap">
+            <td data-label="操作" style="white-space:nowrap">
               <button class="mini" onclick="openRule(${esc(r.id)})">编辑</button>
               <button class="mini danger" onclick="delRule(${esc(r.id)}, '${jesc(r.name)}')">删除</button>
             </td>
@@ -1254,10 +1329,10 @@ function renderCerts(rows) {
     const renderRow = (c) => {
       if (c.error) {
         return `<tr>
-          <td>${esc(c.primaryDomain || c.host)}</td>
-          <td colspan="4" class="mono" style="color:var(--err)">${esc(c.error)}</td>
-          <td><span class="tag err">不可用</span></td>
-          <td></td>
+          <td data-label="主域名">${esc(c.primaryDomain || c.host)}</td>
+          <td data-label="错误" colspan="4" class="mono" style="color:var(--err)">${esc(c.error)}</td>
+          <td data-label="状态"><span class="tag err">不可用</span></td>
+          <td data-label="操作"></td>
         </tr>`;
       }
       const dleft = c.daysLeft;
@@ -1342,19 +1417,19 @@ function renderCerts(rows) {
           + 'white-space:nowrap">' + renewBtn + deleteBtn + '</span>';
 
       return `<tr>
-        <td><b>${esc(c.primaryDomain || c.host)}</b></td>
-        <td class="mono" style="max-width:200px;overflow:hidden;text-overflow:ellipsis">${esc(c.issuer)}</td>
-        <td><span class="tag">${esc(c.keyType || '-')}</span></td>
-        <td class="mono">${esc(new Date(c.notAfter * 1000).toLocaleDateString())}${
+        <td data-label="主域名"><b>${esc(c.primaryDomain || c.host)}</b></td>
+        <td data-label="颁发者" class="mono" style="max-width:200px;overflow:hidden;text-overflow:ellipsis">${esc(c.issuer)}</td>
+        <td data-label="类型"><span class="tag">${esc(c.keyType || '-')}</span></td>
+        <td data-label="有效期" class="mono">${esc(new Date(c.notAfter * 1000).toLocaleDateString())}${
           c.autoRenew
             ? '<div style="margin-top:3px"><span class="tag ok" '
               + 'title="飞牛 OS 会自动续期这张证书，无需手动干预">'
               + '自动续签</span></div>'
             : ''
         }</td>
-        <td>${domCell}</td>
-        <td><span class="tag ${cls}">${dtxt}</span></td>
-        <td>${opCell}</td>
+        <td data-label="覆盖域名">${domCell}</td>
+        <td data-label="状态"><span class="tag ${cls}">${dtxt}</span></td>
+        <td data-label="操作">${opCell}</td>
       </tr>`;
     };
 
@@ -1572,13 +1647,13 @@ function renderDDNS(rows) {
         const st = r.status || '';
         const cls = st === 'suc' ? 'ok' : (st === 'loading' || st === 'init' ? 'warn' : 'err');
         return `<tr>
-          <td><b>${esc(r.domain)}</b></td>
-          <td><span class="tag">${esc(r.providerAlias || r.provider || '-')}</span></td>
-          <td class="mono" style="font-size:12px">${esc(r.ipv4Addr || r.ipv4_addr || r.ipv4 || '-')}</td>
-          <td class="mono" style="font-size:13px;word-break:break-all;width:180px" title="${esc(r.ipv6Addr || r.ipv6_addr || r.ipv6 || '-')}">${esc(r.ipv6Addr || r.ipv6_addr || r.ipv6 || '-')}</td>
-          <td><span class="tag ${cls}">${esc(st || '-')}</span></td>
-          <td class="mono">${esc(r.updateInterval || r.update_interval || '-')} 分</td>
-          <td style="white-space:nowrap">${capOk('ddns.write')
+          <td data-label="域名"><b>${esc(r.domain)}</b></td>
+          <td data-label="服务商"><span class="tag">${esc(r.providerAlias || r.provider || '-')}</span></td>
+          <td data-label="IPv4" class="mono" style="font-size:12px">${esc(r.ipv4Addr || r.ipv4_addr || r.ipv4 || '-')}</td>
+          <td data-label="IPv6" class="mono" style="font-size:13px;word-break:break-all;width:180px" title="${esc(r.ipv6Addr || r.ipv6_addr || r.ipv6 || '-')}">${esc(r.ipv6Addr || r.ipv6_addr || r.ipv6 || '-')}</td>
+          <td data-label="状态"><span class="tag ${cls}">${esc(st || '-')}</span></td>
+          <td data-label="间隔" class="mono">${esc(r.updateInterval || r.update_interval || '-')} 分</td>
+          <td data-label="操作" style="white-space:nowrap">${capOk('ddns.write')
             ? `<button class="mini" onclick="editDDNS('${jesc(r.domain)}', ${esc(r.updateInterval || r.update_interval || 5)})">编辑</button>
                <button class="mini danger" onclick="delDDNS('${jesc(r.domain)}')">删除</button>`
             : '<span style="color:var(--tx2);font-size:12px">只读</span>'}</td>
