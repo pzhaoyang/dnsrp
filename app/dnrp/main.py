@@ -93,19 +93,32 @@ async def run(verbose: bool = False) -> int:
     else:
         log.info("暂无启用的反代规则")
 
-    # 3. UI + API 服务（HTTP 端口，ui/config 里 type:url 直连这里）
+    # 3. UI + API 服务
     #
-    # ★ 为什么用 HTTP 端口而不是 CGI：
-    #   走 CGI 的话，调用 fnOS 内部接口需要用户的会话密钥做签名，
-    #   而 CGI 环境拿不到。改为应用自己起 HTTP 服务，
-    #   ui/config 用 type:url 让浏览器直连 —— 与 fncleankernel / OpenList
-    #   等官方认可的第三方应用一致，用户点开即用，不需要任何认证。
-    ui_port = config.UI_PORT
-    api_task = asyncio.create_task(
-        api_server.serve_http(ui_port, config.WWW_DIR, proxy),
-        name="ui-http",
-    )
-    log.info("UI 访问地址: http://<NAS>: %d/", ui_port)
+    # ★ 默认走 CGI（unix socket），不监听任何 TCP 端口：
+    #   ui/config 用 type:iframe 指向 /cgi/ThirdParty/dnsrp/index.cgi/，
+    #   fnOS web 自带登录态保护（未登录跳登录页），公网无法直连。
+    #   之前用 type:url + 8765 直连，导致管理界面在公网裸奔
+    #   （打开首页就白送 API token，任何人可看 DDNS 明文密钥、改规则）。
+    #
+    #   早期改 CGI 是因为"CGI 环境拿不到会话密钥"——但后来认证已改成
+    #   用保存的账号密码登录，不依赖 CGI 的会话密钥，所以 CGI 模式可行。
+    #
+    #   紧急回退：设 DNRP_UI_MODE=http 可切回旧的 8765 直连模式。
+    ui_mode = os.environ.get("DNRP_UI_MODE", "cgi").lower()
+    if ui_mode == "http":
+        ui_port = config.UI_PORT
+        api_task = asyncio.create_task(
+            api_server.serve_http(ui_port, config.WWW_DIR, proxy),
+            name="ui-http",
+        )
+        log.warning("UI 使用 HTTP 直连模式 :%d（公网可见，仅供调试）", ui_port)
+    else:
+        api_task = asyncio.create_task(
+            api_server.serve_api(config.SOCKET_PATH, proxy),
+            name="api-unix",
+        )
+        log.info("UI 使用 CGI 模式（unix socket，无独立端口）")
 
     # 4. 等信号
     stop = asyncio.Event()

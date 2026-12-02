@@ -236,7 +236,21 @@ serve_static() {
 
     local mime size
     mime="$(detect_mime "$target")"
-    size="$(wc -c < "$target")"
+
+    # ★ CGI 模式下：首页注入 token 占位符。
+    #   后端 serve_api（unix socket）不校验 token，
+    #   这里填固定值即可让前端 X-Dnrp-Auth 头不为空。
+    #   CGI 路径本身受 fnOS web 登录态保护（未登录会跳登录页），
+    #   所以这里不需要随机 token —— 安全性由 fnOS 统一负责。
+    local is_index=0
+    case "$target" in */index.html) is_index=1 ;; esac
+    if [ "$is_index" = "1" ]; then
+        OUT_BODY="$(mktemp)" || send_text "500 Internal Server Error" "mktemp failed"
+        sed 's/%%AUTH_TOKEN%%/cgi-mode/g' "$target" > "$OUT_BODY"
+        size="$(wc -c < "$OUT_BODY")"
+    else
+        size="$(wc -c < "$target")"
+    fi
 
     cgi_header "Content-Type: $mime"
     cgi_header "Content-Length: $size"
@@ -244,7 +258,13 @@ serve_static() {
     cgi_header "Cache-Control: no-store, must-revalidate"
     cgi_header ""
 
-    [ "$REQUEST_METHOD" != "HEAD" ] && cat "$target"
+    if [ "$REQUEST_METHOD" != "HEAD" ]; then
+        if [ "$is_index" = "1" ]; then
+            cat "$OUT_BODY"
+        else
+            cat "$target"
+        fi
+    fi
     exit 0
 }
 
