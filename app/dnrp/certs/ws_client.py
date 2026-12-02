@@ -523,41 +523,68 @@ class FnosClient:
         self, req: str, data: Any = None, flat: dict[str, Any] | None = None,
         timeout: float = 30,
     ) -> Any:
-        """发起一次签名调用，返回 data 字段（失败抛异常）。"""
-        # ★ 串行化整个 send+wait：共享 client 会被多个线程调用，
-        #   _wait() 只认自己的 reqid、会丢弃其它帧，并发必然互相吞响应。
-        try:
-            with self._call_lock:
-                # 惰性连接：首次调用时建立 WebSocket
-                self._ensure_connected()
+        """发起一次签名调用，返回 data 字段（失败抛异常）。
 
-                obj: dict[str, Any] = {"reqid": self._reqid(), "req": req}
-                if data is not None:
-                    obj["data"] = data
-                if flat:
-                    obj.update(flat)
+        ★ 会话自愈：fnOS 的登录会话有有效期（实测约 1~2 小时），过期后
+          所有 API 报 errno=4224「没有登录」。fnOS 自己的前端遇到 4224
+          也是「重新登录 + 重试」。这里共享 client 做同样处理，
+          避免会话过期导致能力探测 FAIL、前端反复触发登录。
+        """
+        for attempt in (0, 1):
+            # ★ 串行化整个 send+wait：共享 client 会被多个线程调用，
+            #   _wait() 只认自己的 reqid、会丢弃其它帧，并发必然互相吞响应。
+            try:
+                with self._call_lock:
+                    # 惰性连接：首次调用时建立 WebSocket
+                    self._ensure_connected()
 
-                self._ws.send(self._sign(obj))
-                r = self._wait(obj["reqid"], timeout)
-        except (FnosWsError, OSError, TimeoutError) as exc:
-            # ★ 连接层错误：若是共享 client，标记失效让下次调用重新登录。
-            #   注意只处理"连接断开"类，不处理业务 errno（业务错误连接还活着）。
-            if self._shared:
-                msg = str(exc)
-                if ("关闭" in msg or "断开" in msg or "断开" in msg
-                        or "closed" in msg.lower() or "超时" in msg):
-                    invalidate_shared()
-            raise
+                    obj: dict[str, Any] = {"reqid": self._reqid(), "req": req}
+                    if data is not None:
+                        obj["data"] = data
+                    if flat:
+                        obj.update(flat)
 
-        if r.get("result") != "succ":
+                    self._ws.send(self._sign(obj))
+                    r = self._wait(obj["reqid"], timeout)
+            except (FnosWsError, OSError, TimeoutError) as exc:
+                # 连接层错误：若是共享 client，标记失效让下次调用重新登录。
+                if self._shared:
+                    msg = str(exc)
+                    if ("关闭" in msg or "断开" in msg
+                            or "closed" in msg.lower() or "超时" in msg):
+                        invalidate_shared()
+                raise
+
+            if r.get("result") == "succ":
+                return r.get("data")
+
             errno = r.get("errno")
+            # ★ 会话过期（4224 未登录 / 65534 验签失败）：
+            #   共享 client 在同一对象上重新登录并重试一次。
+            #   不调 invalidate_shared()，保持 _shared_client 指向 self，
+            #   避免"当前 self 重登 + 管理器重建"造成两次登录。
+            if errno in (4224, 65534) and attempt == 0 and self._shared:
+                log.info("会话过期 errno=%s，重新登录并重试: %s", errno, req)
+                try:
+                    with self._call_lock:
+                        try:
+                            self._ws.close()
+                        except Exception:              # noqa: BLE001
+                            pass
+                        self._ws = None
+                        self._ensure_connected()       # 重新登录（同一对象）
+                except Exception as exc:               # noqa: BLE001
+                    log.warning("重新登录失败: %s", exc)
+                    invalidate_shared()
+                    raise
+                continue
+
             msg = r.get("errmsg") or ""
             hint = _ERRNO_HINT.get(errno or 0, "")
             raise FnosWsError(
                 f"{req} 失败: errno={errno} {msg}"
                 + (f"\n  {hint}" if hint else "")
             )
-        return r.get("data")
 
     def close(self) -> None:
         # ★ 共享 client 不允许被单个 handler 关闭（会导致后续调用要重新登录）
