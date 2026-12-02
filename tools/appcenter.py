@@ -47,6 +47,8 @@ HOST = os.environ.get("DNRP_HOST", "127.0.0.1")
 WS_PORT = int(os.environ.get("DNRP_WS_PORT", "16667"))
 USER = os.environ.get("DNRP_USER", "")
 PASS = os.environ.get("DNRP_PASS", "")
+# 访问码（NAS 开了「访问保护」时必须提供，否则 WS 握手返回 401）
+ACCESS_CODE = os.environ.get("DNRP_ACCESS_CODE", "")
 APPC_SOCK = os.environ.get("DNRP_APPC_SOCK",
                            "/run/com.trim.app.center.web.sock")
 BASE = "/app-center/v1"
@@ -65,9 +67,16 @@ class WS:
         self.buf = b""
 
         key = base64.b64encode(os.urandom(16)).decode()
+        # ★ 访问码：NAS 开了访问保护时，握手必须带 x-access-code 头
+        ac_hdr = ""
+        if ACCESS_CODE:
+            ac_b64 = base64.b64encode(ACCESS_CODE.encode()).decode()
+            ac_hdr = (f"x-access-code: {ac_b64}\r\n"
+                      f"x-access-source: web\r\n")
         self.sock.sendall((
             f"GET /websocket?type=main HTTP/1.1\r\n"
             f"Host: {HOST}:{WS_PORT}\r\n"
+            f"{ac_hdr}"
             f"Upgrade: websocket\r\nConnection: Upgrade\r\n"
             f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
         ).encode())
