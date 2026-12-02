@@ -29,6 +29,7 @@ import ssl
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 from typing import Any
 from urllib.parse import urlparse
@@ -143,6 +144,18 @@ class WebSocket:
 
         self.buf = resp.split(b"\r\n\r\n", 1)[1]
 
+    def ping(self) -> None:
+        """发送 WebSocket ping 控制帧保活。
+
+        ★ fnOS 的 WS 连接空闲约 5 分钟会被服务端关闭（前端用 15s 心跳）。
+          定期发 ping 让服务端知道客户端还活着，避免共享连接被断开、
+          下次调用又重新登录。服务端的 pong 会被 recv_text 静默跳过。
+        """
+        data = b"ping"
+        mask = os.urandom(4)
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+        self.sock.sendall(bytes([0x89, 0x80 | len(data)]) + mask + masked)
+
     def send(self, text: str) -> None:
         payload = text.encode()
         mask = os.urandom(4)
@@ -235,6 +248,15 @@ class FnosClient:
         self.cookie = cookie
 
         self._ws: WebSocket | None = None
+        # ★ 并发锁：_wait() 会丢弃 reqid 不匹配的帧。
+        #   若多个线程同时 call()，A 的响应会被 B 吞掉导致互相超时。
+        #   锁住整个 send+wait，保证同一 client 上一次只有一个在途请求。
+        self._call_lock = threading.Lock()
+        # 共享 client 的 close() 变成 no-op（避免 handler 关闭后连接断开）
+        self._shared = False
+        # 显式失效标志：只有 invalidate_shared() 会置 True。
+        # 不探测 socket（SSLSocket 对 MSG_PEEK|MSG_DONTWAIT 不可靠，会误判）。
+        self._dead = False
         self._counter = secrets.randbits(24) | 0x1000
         self.secret = b""
         self.did = ""
@@ -502,17 +524,30 @@ class FnosClient:
         timeout: float = 30,
     ) -> Any:
         """发起一次签名调用，返回 data 字段（失败抛异常）。"""
-        # 惰性连接：首次调用时建立 WebSocket
-        self._ensure_connected()
+        # ★ 串行化整个 send+wait：共享 client 会被多个线程调用，
+        #   _wait() 只认自己的 reqid、会丢弃其它帧，并发必然互相吞响应。
+        try:
+            with self._call_lock:
+                # 惰性连接：首次调用时建立 WebSocket
+                self._ensure_connected()
 
-        obj: dict[str, Any] = {"reqid": self._reqid(), "req": req}
-        if data is not None:
-            obj["data"] = data
-        if flat:
-            obj.update(flat)
+                obj: dict[str, Any] = {"reqid": self._reqid(), "req": req}
+                if data is not None:
+                    obj["data"] = data
+                if flat:
+                    obj.update(flat)
 
-        self._ws.send(self._sign(obj))
-        r = self._wait(obj["reqid"], timeout)
+                self._ws.send(self._sign(obj))
+                r = self._wait(obj["reqid"], timeout)
+        except (FnosWsError, OSError, TimeoutError) as exc:
+            # ★ 连接层错误：若是共享 client，标记失效让下次调用重新登录。
+            #   注意只处理"连接断开"类，不处理业务 errno（业务错误连接还活着）。
+            if self._shared:
+                msg = str(exc)
+                if ("关闭" in msg or "断开" in msg or "断开" in msg
+                        or "closed" in msg.lower() or "超时" in msg):
+                    invalidate_shared()
+            raise
 
         if r.get("result") != "succ":
             errno = r.get("errno")
@@ -525,6 +560,15 @@ class FnosClient:
         return r.get("data")
 
     def close(self) -> None:
+        # ★ 共享 client 不允许被单个 handler 关闭（会导致后续调用要重新登录）
+        if self._shared:
+            return
+        if self._ws:
+            self._ws.close()
+            self._ws = None
+
+    def force_close(self) -> None:
+        """真正关闭连接（仅共享管理器失效重建时调用）。"""
         if self._ws:
             self._ws.close()
             self._ws = None
@@ -550,6 +594,125 @@ _ERRNO_HINT: dict[int, str] = {
     65534: "验签失败（会话未绑定或 HMAC 不匹配）",
     65535: "未知错误",
 }
+
+
+# ---------------------------------------------------------------- 共享会话
+#
+# ★ 背景：fnOS 的 secret 绑定在「建立它的那条 WebSocket 连接」上
+#   （实测：换连接用旧 secret 签名报 errno=65534 / 401）。
+#   所以浏览器网页的 secret 我们无法借用，必须自己登录一次。
+#   但同一个连接内 secret 可反复用于签名 —— 因此进程内共享一个 client，
+#   登录一次，之后所有 API 调用复用它，不再重复登录。
+#
+# 长任务（证书签发/轮询 180s）不用共享 client，避免长时间占着锁阻塞日常操作。
+
+_shared_client: "FnosClient | None" = None
+_shared_lock = threading.Lock()
+_heartbeat_thread: "threading.Thread | None" = None
+HEARTBEAT_INTERVAL = 30                 # 秒（fnOS 前端用 15s，30s 足够且更省）
+
+
+def _heartbeat_loop() -> None:
+    """后台保活：每 30s 在共享连接上发一次 ping，避免被服务端空闲断开。"""
+    import time as _t
+    while True:
+        _t.sleep(HEARTBEAT_INTERVAL)
+        with _shared_lock:
+            cli = _shared_client
+        if cli is None or cli._dead or cli._ws is None:
+            log.debug("心跳：无有效共享会话，跳过")
+            continue
+        # 用 call 锁保护，避免和业务调用的 send 交错
+        failed = False
+        try:
+            with cli._call_lock:
+                cli._ws.ping()
+            log.debug("共享会话心跳 ping 已发送")
+        except Exception as exc:               # noqa: BLE001
+            log.debug("心跳失败: %s", exc)
+            failed = True
+        # ★ 在 call 锁外失效，避免锁顺序死锁（call_lock -> shared_lock）
+        if failed:
+            invalidate_shared()
+
+
+def _start_heartbeat() -> None:
+    global _heartbeat_thread
+    if _heartbeat_thread is not None and _heartbeat_thread.is_alive():
+        return
+    _heartbeat_thread = threading.Thread(
+        target=_heartbeat_loop, name="dnrp-ws-heartbeat", daemon=True)
+    _heartbeat_thread.start()
+    log.debug("共享会话心跳线程已启动")
+
+
+def _is_dead(cli: "FnosClient | None") -> bool:
+    """判断共享 client 是否已失效。
+
+    ★ 只用显式标志，不探测 socket：
+      SSLSocket 对 MSG_PEEK|MSG_DONTWAIT 会抛异常，误判成"连接已关闭"，
+      导致每次调用都重新登录（实测踩坑）。
+      真正的连接断开由 call() 捕获异常后调 invalidate_shared() 置标志。
+    """
+    if cli is None or cli._dead or cli._ws is None:
+        return True
+    return False
+
+
+def invalidate_shared() -> None:
+    """标记共享 client 失效，下次 get_shared_client 会重新登录。
+
+    在 call 遇到 401/65534/连接断开/超时时调用。
+    """
+    global _shared_client
+    with _shared_lock:
+        if _shared_client is not None:
+            _shared_client._dead = True
+            try:
+                _shared_client.force_close()
+            except Exception:                  # noqa: BLE001
+                pass
+        _shared_client = None
+    log.info("共享会话已失效，下次调用将重新登录")
+
+
+def get_shared_client(
+    host: str, port: int, username: str, password: str, access_code: str = ""
+) -> "FnosClient":
+    """获取进程内共享的已登录 client（登录一次，长期复用）。
+
+    双重检查锁：避免并发发现失效时多个线程同时重新登录。
+    """
+    global _shared_client
+    if not _is_dead(_shared_client):
+        return _shared_client                  # type: ignore[return-value]
+
+    with _shared_lock:
+        # 拿到锁后再检查一次（别的线程可能刚重建好）
+        if not _is_dead(_shared_client):
+            return _shared_client              # type: ignore[return-value]
+        cli = FnosClient(
+            host=host, port=port, username=username,
+            password=password, access_code=access_code,
+        )
+        cli.connect()                           # 唯一的登录点
+        cli._shared = True                      # close() 变 no-op
+        _shared_client = cli
+        _start_heartbeat()                      # 启动保活，避免空闲被断开
+        log.info("已建立共享 fnOS 会话（本进程仅登录一次）")
+        return cli
+
+
+def new_client(
+    host: str, port: int, username: str, password: str, access_code: str = ""
+) -> "FnosClient":
+    """新建一个独立 client（用于签发等长任务，不占用共享会话的锁）。"""
+    cli = FnosClient(
+        host=host, port=port, username=username,
+        password=password, access_code=access_code,
+    )
+    cli.connect()
+    return cli
 
 
 def detect_webui_port() -> int:

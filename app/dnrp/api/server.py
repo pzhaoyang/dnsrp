@@ -103,20 +103,8 @@ def _save_fn_cfg(user: str, password: str, access_code: str = "") -> None:
     }
 
 
-def _fn_client(cred: "Credentials | None" = None, access_code: str = ""):
-    """构造一个已登录的 fnOS 客户端。调用方负责 close()。
-
-    ★ 认证方式：**用本应用保存的用户名密码新建会话**。
-
-    为什么不用浏览器的网页会话（Cookie / localStorage 里的 secret）：
-      已实测（2026-11-23），fnOS 的 secret 是**连接级绑定**的 ——
-      从浏览器拿到的 secret 放到后端新建的连接上用，
-      服务端报 errno=65534「验签失败（会话未绑定）」。
-      这是 fnOS 防止跨进程复用会话的设计，绕不过去。
-
-    所以只能用密码登录：secret 与连接同源，验签必然通过。
-    代价是用户需要保存一次账号密码（存本机，0600）。
-    """
+def _fn_cred():
+    """读取保存的 fnOS 凭据，返回 (host, port, user, pass, access_code)。"""
     from ..certs import ws_client
 
     cfg = _load_fn_cfg()
@@ -125,16 +113,35 @@ def _fn_client(cred: "Credentials | None" = None, access_code: str = ""):
             "尚未配置飞牛 OS 账号。\n"
             "请到「设置」里填写用户名和密码（只需一次）。"
         )
-
-    cli = ws_client.FnosClient(
-        host="127.0.0.1",
-        port=ws_client.detect_webui_port(),
-        username=cfg["user"],
-        password=cfg["pass"],
-        access_code=access_code or cfg.get("access_code", ""),
+    return (
+        "127.0.0.1",
+        ws_client.detect_webui_port(),
+        cfg["user"],
+        cfg["pass"],
+        cfg.get("access_code", ""),
     )
-    cli.connect()
-    return cli
+
+
+def _fn_client(cred: "Credentials | None" = None, access_code: str = "",
+               shared: bool = True):
+    """获取一个已登录的 fnOS 客户端。
+
+    ★ 默认 shared=True：返回进程内共享 client，登录一次长期复用。
+      fnOS 的 secret 绑定在建立它的那条连接上（跨连接用报 65534），
+      所以浏览器网页会话无法借用，必须自己登录；但同一连接内可反复签名，
+      因此进程内共享一个即可，避免每次打开页面都登录。
+
+    ★ shared=False：新建独立 client（证书签发/轮询等长任务用），
+      避免长时间占用共享会话的锁阻塞日常操作。调用方负责 close()。
+    """
+    from ..certs import ws_client
+
+    host, port, user, password, ac = _fn_cred()
+    if access_code:
+        ac = access_code
+    if shared:
+        return ws_client.get_shared_client(host, port, user, password, ac)
+    return ws_client.new_client(host, port, user, password, ac)
 
 
 def _ddns_err(msg: str) -> str:
@@ -641,7 +648,7 @@ class ApiApp:
         def _do() -> dict[str, Any]:
             from ..certs import manager as cert_mgr
 
-            cli = _fn_client()
+            cli = _fn_client(shared=False)   # 长任务（轮询）用独立 client，不占共享锁
             try:
                 return cert_mgr.renew_cert(cli, cert_id, wait=True)
             finally:
@@ -839,14 +846,20 @@ class ApiApp:
         except OSError as exc:
             return Response.error(f"保存凭据失败: {exc}", 500)
 
+        # ★ 凭据变了，共享会话（用旧凭据登录的）必须失效，
+        #   否则后续还用旧会话，用户改密码/访问码不生效。
+        from ..certs import ws_client
+        ws_client.invalidate_shared()
+
         return Response.ok({"saved": True})
 
     async def h_settings_test(self, req: Request) -> Response:
         """测试凭据是否可用。"""
         from ..certs import ws_client
 
+        # 测试用的是刚保存的凭据，必须用独立 client（共享 client 还是旧会话）
         try:
-            cli = _fn_client()
+            cli = _fn_client(shared=False)
         except RuntimeError as exc:
             return Response.error(str(exc), 400)
         except ws_client.TwofaRequired:
@@ -894,7 +907,7 @@ class ApiApp:
 
         # 签发是长任务，放到线程里跑，避免阻塞事件循环
         def _do_issue() -> dict[str, Any]:
-            cli = _fn_client()
+            cli = _fn_client(shared=False)   # 长任务（签发+轮询）用独立 client
             try:
                 # ★ 只有账号确实开启了 2FA（connect 阶段拿到 accessToken）才需要验证码。
                 #   非 2FA 账号若表单残留验证码，twofa_verify 会因缺少 accessToken 报错，

@@ -309,14 +309,14 @@ def _open_session() -> Any:
     try:
         from .certs import ws_client
 
-        cli = ws_client.FnosClient(
+        # ★ 用共享 client（进程内只登录一次）
+        cli = ws_client.get_shared_client(
             host="127.0.0.1",
             port=ws_client.detect_webui_port(),
             username=cfg["user"],
             password=cfg["pass"],
             access_code=cfg.get("access_code", ""),
         )
-        cli.connect()
         return cli
     except Exception as exc:               # noqa: BLE001
         log.warning("建立 fnOS 会话失败: %s", exc)

@@ -343,14 +343,14 @@ def _fnos_cert_info() -> dict[str, dict]:
         from ..certs import ws_client
         from ..certs import manager as cert_mgr
 
-        cli = ws_client.FnosClient(
+        # ★ 用共享 client（进程内只登录一次）
+        cli = ws_client.get_shared_client(
             host="127.0.0.1",
             port=ws_client.detect_webui_port(),
             username=cfg["user"],
             password=cfg["pass"],
             access_code=cfg.get("access_code", ""),
         )
-        cli.connect()
         try:
             for row in cert_mgr.list_certs(cli):
                 dom = str(row.get("domain") or "")
