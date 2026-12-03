@@ -361,9 +361,9 @@ body.tiny header h1{font-size:16px}
       <input type="text" id="cfg-ac" placeholder="若 NAS 开启了访问保护才需要">
     </div>
     <div class="bar">
-      <button class="pri" onclick="saveFnCfg()" id="cfg-save">保存</button>
-      <button onclick="testFnCfg()" id="cfg-test">测试连接</button>
+      <button class="pri" onclick="saveFnCfg()" id="cfg-save">保存并登录</button>
       <button onclick="recheckCaps()">重新检测能力</button>
+      <button class="danger" onclick="clearFnCfg()">清除账号</button>
     </div>
     <div id="cfg-status" style="margin-top:12px;font-size:13px"></div>
   </div>
@@ -487,12 +487,6 @@ body.tiny header h1{font-size:16px}
         </select>
         <div class="tip">证书通过 DNS-01 验证，需要该根域的 DNS 商凭据</div>
       </div>
-      <div class="field" id="f-twofa" style="display:none">
-        <label>2FA 验证码<span class="req">*</span></label>
-        <input type="text" id="i-twofa" placeholder="6 位数字" maxlength="6">
-        <div class="tip">该账号开了双重验证，验证码 30 秒过期</div>
-      </div>
-
       <!-- 签发过程中的进度反馈（25~120 秒，不能没有提示）-->
       <div id="issue-progress" style="display:none;margin-top:12px;padding:10px;
            background:var(--bg2);border-radius:6px;font-size:13px"></div>
@@ -1859,8 +1853,6 @@ async function openIssue() {
   $('i-desc').value = 'dnsrp';
   $('i-email').value = '';
   $('i-ecc').value = '0';
-  $('i-twofa').value = '';
-  $('f-twofa').style.display = 'none';
   $('issue-mask').classList.add('on');
 
   // 填充 DDNS 记录下拉（用官方 API）
@@ -1907,8 +1899,6 @@ function resetIssueForm() {
   if (f('i-domains')) f('i-domains').value = '';
   if (f('i-desc')) f('i-desc').value = 'dnsrp';
   if (f('i-email')) { f('i-email').value = ''; f('i-email').disabled = false; }
-  if (f('i-twofa')) f('i-twofa').value = '';
-  if (f('f-twofa')) f('f-twofa').style.display = 'none';
 }
 
 function onEccChange() {
@@ -1970,7 +1960,6 @@ async function submitIssue() {
       email: $('i-email').disabled ? '' : $('i-email').value.trim(),
       ecc: $('i-ecc').value === '1',
       ddns_id: $('i-ddns').value || null,
-      twofa: $('i-twofa').value.trim(),
     };
 
     const r = await api('certs/issue', { method: 'POST', body });
@@ -2007,10 +1996,12 @@ async function submitIssue() {
     closeIssue(true);
 
     if (msg.includes('2FA') || msg.includes('验证码')) {
-      const mask = $('issue-mask');
-      if (mask) mask.classList.add('on');   // 2FA 要重新填，窗口留着
-      $('f-twofa').style.display = '';
-      showDialog('需要双重验证', msg, [{ text: '知道了', pri: true }]);
+      // 2FA 已在设置页完成：引导用户去设置页验证，而不是签发框里填
+      showDialog('需要双重验证',
+        '该账号开启了双重验证，请先到「设置」页完成 2FA 验证，再回来签发。'
+        + '<br><br><span style="color:var(--tx2);font-size:12px">'
+        + esc(msg) + '</span>',
+        [{ text: '知道了', pri: true }]);
     } else if (msg.includes('DDNS') || msg.includes('Domain Not Match')) {
       showDdnsRequirementDialog(msg, domains);
     } else {
@@ -2072,6 +2063,52 @@ async function loadSettings() {
   $('cfg-status').innerHTML = '';
 }
 
+// 登录成功后的界面更新（非 2FA / 2FA 共用）
+function showLoginSuccess(d) {
+  $('cfg-status').innerHTML =
+    `<span class="tag ok">✓ 登录成功</span> uid=${esc(d.uid)} `
+    + (d.admin ? '<span class="tag pri">管理员</span>' : '');
+  $('cfg-pass').value = '';
+  toast('已保存并登录', 'ok');
+  loadCapabilities(true);
+  checkAuth();
+  refreshAll();
+}
+
+// 弹出 2FA 验证码对话框（用户开了双重验证时用）
+async function prompt2fa() {
+  let lastErr = '';
+  while (true) {
+    const v = await showPrompt({
+      title: '双重验证（2FA）',
+      body: lastErr
+        ? `<div style="color:var(--err);font-size:12px;margin-bottom:10px">${esc(lastErr)}</div>`
+        : '<div style="color:var(--tx2);font-size:12px;margin-bottom:10px">'
+          + '该账号开启了双重验证，请输入验证器 App 中的 6 位验证码。</div>',
+      fields: [{
+        id: 'twofa-code', label: '验证码', type: 'text',
+        placeholder: '6 位数字', value: '',
+      }],
+      okText: '验证并登录', cancelText: '取消',
+    });
+    if (!v) return;                    // 用户取消
+    const code = (v['twofa-code'] || '').trim();
+    if (!/^\d{6}$/.test(code)) {
+      lastErr = '请输入 6 位数字验证码';
+      continue;
+    }
+    try {
+      const d = await api('settings/fnos/2fa', {
+        method: 'POST', body: { code },
+      });
+      showLoginSuccess(d);
+      return;
+    } catch (e) {
+      lastErr = e.message || '验证失败，请重试';
+    }
+  }
+}
+
 async function saveFnCfg() {
   const user = $('cfg-user').value.trim();
   const pass = $('cfg-pass').value;
@@ -2082,35 +2119,47 @@ async function saveFnCfg() {
 
   const btn = $('cfg-save');
   btn.disabled = true;
+  $('cfg-status').innerHTML = '<span class="spin"></span>正在登录…';
   try {
-    await api('settings/fnos', { method: 'PUT', body: { user, pass, access_code: ac } });
-    toast('账号已保存', 'ok');
-    // 保存后立刻重探能力，让界面反映真实可用状态
-    await loadCapabilities(true);
-    await checkAuth();
-    refreshAll();
+    // 一步式：保存凭据 + 登录
+    const d = await api('settings/fnos/login', {
+      method: 'POST', body: { user, pass, access_code: ac },
+    });
+    showLoginSuccess(d);
   } catch (e) {
-    toast(e.message, 'err');
+    const msg = e.message || '';
+    if (/2FA|验证码/.test(msg)) {
+      // 凭据已保存，弹出 2FA 对话框完成登录
+      $('cfg-status').innerHTML = '<span class="tag warn">需要 2FA 验证</span>';
+      await prompt2fa();
+    } else {
+      $('cfg-status').innerHTML = `<span class="tag err">失败</span> ${esc(msg)}`;
+      toast(msg, 'err');
+    }
   } finally {
     btn.disabled = false;
   }
 }
 
-async function testFnCfg() {
-  const btn = $('cfg-test');
-  btn.disabled = true;
-  $('cfg-status').innerHTML = '<span class="spin"></span>测试中…';
+async function clearFnCfg() {
+  const ok = await showConfirm({
+    title: '清除账号信息',
+    body: '确定要清除已保存的飞牛 OS 用户名和密码吗？'
+        + '<br><br>清除后当前登录会话也会失效，需要重新登录才能使用证书签发和 DDNS 管理。',
+    okText: '确认清除', cancelText: '取消', danger: true,
+  });
+  if (!ok) return;
   try {
-    const d = await api('settings/fnos/test', { method: 'POST' });
-    $('cfg-status').innerHTML =
-      `<span class="tag ok">连接成功</span> uid=${esc(d.uid)} `
-      + (d.admin ? '<span class="tag pri">管理员</span>' : '');
-    toast('连接成功', 'ok');
+    await api('settings/fnos', { method: 'DELETE' });
+    $('cfg-user').value = '';
+    $('cfg-pass').value = '';
+    $('cfg-ac').value = '';
+    $('cfg-status').innerHTML = '<span class="tag warn">已清除，请重新登录</span>';
+    toast('账号信息已清除', 'ok');
+    await loadCapabilities(true);
+    await checkAuth();
   } catch (e) {
-    $('cfg-status').innerHTML = `<span class="tag err">失败</span> ${esc(e.message)}`;
     toast(e.message, 'err');
-  } finally {
-    btn.disabled = false;
   }
 }
 

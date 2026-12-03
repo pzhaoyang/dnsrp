@@ -270,11 +270,14 @@ class FnosClient:
 
     # --------------------------------------------------------- 连接与认证
 
-    def connect(self) -> dict[str, Any]:
+    def connect(self, allow_2fa_pending: bool = False,
+                token: str = "") -> dict[str, Any]:
         """建立连接并登录。
 
-        有 cookie 时走 cookie 认证（可绕开 2FA）；
-        否则走密码登录，2FA 账号会抛 TwofaRequired。
+        ★ token：浏览器已登录会话的 fnos-token，用它走 user.authToken
+          直接换 secret（fnOS 官方方式，免密码、免 2FA）。优先使用。
+        ★ allow_2fa_pending=True：2FA 账号不抛 TwofaRequired，
+          而是返回"半登录"client（已持有 accessToken、secret 为空）。
         """
         url = f"wss://{self.host}:{self.port}/websocket?type=main"
         self._ws = WebSocket(url, cookie=self.cookie, access_code=self.access_code)
@@ -283,6 +286,13 @@ class FnosClient:
             # 已有会话密钥（来自浏览器 Cookie），不需要登录
             log.info("使用预置会话密钥，跳过登录流程")
             return {"result": "succ", "token": self._preset_token}
+
+        # ★ 优先用浏览器 token 认证（复用 fnOS 网页登录态，免密码/2FA）
+        if token:
+            try:
+                return self.login_by_token(token)
+            except FnosWsError as exc:
+                log.info("token 认证失败，回退到密码登录: %s", exc)
 
         if self.cookie:
             return self._cookie_login()
@@ -293,7 +303,14 @@ class FnosClient:
         self.did = "d" + "".join(
             secrets.choice("0123456789abcdef") for _ in range(20)
         )
-        return self.login(self.username, self.password)
+        try:
+            return self.login(self.username, self.password)
+        except TwofaRequired:
+            if allow_2fa_pending:
+                # 半登录状态：连接已建、accessToken 已存、secret 待补
+                log.info("2FA 账号进入待验证状态，等待验证码")
+                return {"result": "succ", "twofa_pending": True}
+            raise
 
     def use_secret(self, secret: bytes, token: str = "") -> None:
         """直接注入会话密钥，跳过密码登录。
@@ -384,6 +401,31 @@ class FnosClient:
         self.uid = r.get("uid")
         self.admin = r.get("admin")
         log.info("fnOS 登录成功 uid=%s", self.uid)
+        return r
+
+    def login_by_token(self, token: str) -> dict[str, Any]:
+        """用浏览器已登录会话的 token 换取本连接的 secret。
+
+        ★ 这是 fnOS 官方前端的认证方式（preflight 里的 user.authToken）：
+          用户在网页登录时已完成 2FA，token 代表已认证会话，
+          用它可以在新连接上直接拿 secret，无需密码、无需 2FA。
+          这是 CGI 模式下复用 fnOS 登录信息的关键。
+        """
+        if not token:
+            raise FnosWsError("token 为空")
+        payload = {"token": token, "main": True}
+        r, key, iv = self._encrypted_call("user.authToken", payload)
+        if r.get("result") != "succ":
+            errno = r.get("errno")
+            raise FnosWsError(
+                f"token 认证失败: errno={errno} {r.get('errmsg') or ''}")
+        raw_secret = self._unwrap_secret(r, key, iv)
+        if not raw_secret:
+            raise FnosWsError("token 认证响应缺少 secret")
+        self.secret = raw_secret
+        self.uid = r.get("uid")
+        self.admin = r.get("admin")
+        log.info("通过 fnOS token 建立会话成功 uid=%s（无需密码/2FA）", self.uid)
         return r
 
     def twofa_verify(self, code: str, trusted: bool = True) -> dict[str, Any]:
@@ -704,10 +746,12 @@ def invalidate_shared() -> None:
 
 
 def get_shared_client(
-    host: str, port: int, username: str, password: str, access_code: str = ""
+    host: str, port: int, username: str, password: str, access_code: str = "",
+    token: str = "",
 ) -> "FnosClient":
     """获取进程内共享的已登录 client（登录一次，长期复用）。
 
+    ★ token 为浏览器 fnOS 登录态，有则优先用它认证（免密码/2FA）。
     双重检查锁：避免并发发现失效时多个线程同时重新登录。
     """
     global _shared_client
@@ -722,7 +766,7 @@ def get_shared_client(
             host=host, port=port, username=username,
             password=password, access_code=access_code,
         )
-        cli.connect()                           # 唯一的登录点
+        cli.connect(token=token)                # 唯一的登录点（token 优先）
         cli._shared = True                      # close() 变 no-op
         _shared_client = cli
         _start_heartbeat()                      # 启动保活，避免空闲被断开
@@ -730,15 +774,32 @@ def get_shared_client(
         return cli
 
 
+def set_shared_client(cli: "FnosClient") -> None:
+    """把一个已认证的 client 设为共享会话（用于 2FA 验证成功后）。"""
+    global _shared_client
+    with _shared_lock:
+        if _shared_client is not None and _shared_client is not cli:
+            try:
+                _shared_client.force_close()
+            except Exception:                      # noqa: BLE001
+                pass
+        cli._shared = True                         # close() 变 no-op
+        cli._from_2fa = True                       # 标记：2FA 验证建立的会话
+        _shared_client = cli
+        _start_heartbeat()
+    log.info("已将 2FA 验证后的会话设为共享 client")
+
+
 def new_client(
-    host: str, port: int, username: str, password: str, access_code: str = ""
+    host: str, port: int, username: str, password: str, access_code: str = "",
+    allow_2fa_pending: bool = False, token: str = "",
 ) -> "FnosClient":
     """新建一个独立 client（用于签发等长任务，不占用共享会话的锁）。"""
     cli = FnosClient(
         host=host, port=port, username=username,
         password=password, access_code=access_code,
     )
-    cli.connect()
+    cli.connect(allow_2fa_pending=allow_2fa_pending, token=token)
     return cli
 
 

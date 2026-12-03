@@ -42,6 +42,7 @@ Handler = Callable[["Request"], Awaitable["Response"]]
 #   2FA 验证码 30 秒过期，不能存，只能在签证书时现输。
 
 _FNOS_CFG_CACHE: dict[str, Any] | None = None
+_FNOS_CFG_STAMP: tuple[int, int] | None = None   # 配置文件的 (mtime_ns, size)
 
 
 def _fn_cfg_path():
@@ -49,14 +50,27 @@ def _fn_cfg_path():
 
 
 def _load_fn_cfg() -> dict[str, str] | None:
-    """读取 fnOS 登录凭据。"""
-    global _FNOS_CFG_CACHE
-    if _FNOS_CFG_CACHE is not None:
+    """读取 fnOS 登录凭据。
+
+    ★ 缓存跟随文件的 mtime/size：外部直接改了 fnos.json（如手动恢复凭据），
+      缓存会失效并重新读取。
+      早期写法把空结果永久缓存（_FNOS_CFG_CACHE={} 后一直返回 None），
+      导致文件写回后进程不重启仍提示"尚未配置账号"。
+    """
+    global _FNOS_CFG_CACHE, _FNOS_CFG_STAMP
+    p = _fn_cfg_path()
+    try:
+        st = p.stat()
+        stamp = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        stamp = None
+
+    if _FNOS_CFG_CACHE is not None and stamp == _FNOS_CFG_STAMP:
         return _FNOS_CFG_CACHE or None
 
-    p = _fn_cfg_path()
-    if not p.is_file():
+    if stamp is None or not p.is_file():
         _FNOS_CFG_CACHE = {}
+        _FNOS_CFG_STAMP = stamp
         return None
 
     try:
@@ -65,10 +79,12 @@ def _load_fn_cfg() -> dict[str, str] | None:
         data = _json.loads(p.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         _FNOS_CFG_CACHE = {}
+        _FNOS_CFG_STAMP = stamp
         return None
 
     if not isinstance(data, dict) or not data.get("user") or not data.get("pass"):
         _FNOS_CFG_CACHE = {}
+        _FNOS_CFG_STAMP = stamp
         return None
 
     _FNOS_CFG_CACHE = {
@@ -76,12 +92,13 @@ def _load_fn_cfg() -> dict[str, str] | None:
         "pass": str(data["pass"]),
         "access_code": str(data.get("access_code") or ""),
     }
+    _FNOS_CFG_STAMP = stamp
     return _FNOS_CFG_CACHE
 
 
 def _save_fn_cfg(user: str, password: str, access_code: str = "") -> None:
     """保存 fnOS 登录凭据（0600）。"""
-    global _FNOS_CFG_CACHE
+    global _FNOS_CFG_CACHE, _FNOS_CFG_STAMP
     import json as _json
     import os as _os
 
@@ -98,6 +115,11 @@ def _save_fn_cfg(user: str, password: str, access_code: str = "") -> None:
     except OSError:
         pass
     tmp.replace(p)
+    try:
+        st = p.stat()
+        _FNOS_CFG_STAMP = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        _FNOS_CFG_STAMP = None
     _FNOS_CFG_CACHE = {
         "user": user, "pass": password, "access_code": access_code,
     }
@@ -123,7 +145,8 @@ def _fn_cred():
 
 
 def _fn_client(cred: "Credentials | None" = None, access_code: str = "",
-               shared: bool = True):
+               shared: bool = True, allow_2fa_pending: bool = False,
+               token: str = ""):
     """获取一个已登录的 fnOS 客户端。
 
     ★ 默认 shared=True：返回进程内共享 client，登录一次长期复用。
@@ -136,12 +159,18 @@ def _fn_client(cred: "Credentials | None" = None, access_code: str = "",
     """
     from ..certs import ws_client
 
+    # ★ cred 里带浏览器传来的 fnos-token：优先用它换会话（免密码/2FA）
+    if cred is not None and not token:
+        token = getattr(cred, "token", "") or ""
     host, port, user, password, ac = _fn_cred()
     if access_code:
         ac = access_code
     if shared:
-        return ws_client.get_shared_client(host, port, user, password, ac)
-    return ws_client.new_client(host, port, user, password, ac)
+        return ws_client.get_shared_client(host, port, user, password, ac,
+                                           token=token)
+    return ws_client.new_client(host, port, user, password, ac,
+                                allow_2fa_pending=allow_2fa_pending,
+                                token=token)
 
 
 def _ddns_err(msg: str) -> str:
@@ -316,7 +345,10 @@ class ApiApp:
         # fnOS 凭据
         r.add("GET",  "/api/settings/fnos",     self.h_settings_get)
         r.add("PUT",  "/api/settings/fnos",     self.h_settings_put)
+        r.add("DELETE", "/api/settings/fnos",   self.h_settings_delete)
         r.add("POST", "/api/settings/fnos/test", self.h_settings_test)
+        r.add("POST", "/api/settings/fnos/login", self.h_settings_login)
+        r.add("POST", "/api/settings/fnos/2fa", self.h_settings_2fa)
 
         r.add("GET",  "/api/proxies",           self.h_proxies_list)
         r.add("POST", "/api/proxies",           self.h_proxies_create)
@@ -429,6 +461,11 @@ class ApiApp:
           内部接口失效时，功能降级而不是崩溃。
         """
         cred = req.credentials()
+        # 诊断：记录浏览器是否传来了 fnOS token（只记长度，不记明文）
+        log.info("能力探测请求 token长度=%d secret长度=%d 来源=%s",
+                 len(getattr(cred, "token", "") or ""),
+                 len(getattr(cred, "secret", "") or ""),
+                 getattr(cred, "source", "?"))
 
         def _do() -> dict[str, Any]:
             cs = capabilities.probe(cred)
@@ -648,11 +685,9 @@ class ApiApp:
         def _do() -> dict[str, Any]:
             from ..certs import manager as cert_mgr
 
-            cli = _fn_client(shared=False)   # 长任务（轮询）用独立 client，不占共享锁
-            try:
-                return cert_mgr.renew_cert(cli, cert_id, wait=True)
-            finally:
-                cli.close()
+            # 复用共享会话：2FA 账号验证成功后无需再输验证码
+            cli = _fn_client(shared=True)
+            return cert_mgr.renew_cert(cli, cert_id, wait=True)
 
         try:
             res = await asyncio.get_running_loop().run_in_executor(None, _do)
@@ -853,18 +888,38 @@ class ApiApp:
 
         return Response.ok({"saved": True})
 
-    async def h_settings_test(self, req: Request) -> Response:
-        """测试凭据是否可用。"""
+    async def h_settings_delete(self, _req: Request) -> Response:
+        """清除已保存的 fnOS 账号凭据和当前会话。"""
         from ..certs import ws_client
 
-        # 测试用的是刚保存的凭据，必须用独立 client（共享 client 还是旧会话）
+        global _FNOS_CFG_CACHE, _FNOS_CFG_STAMP
+        p = _fn_cfg_path()
         try:
-            cli = _fn_client(shared=False)
+            p.unlink(missing_ok=True)
+        except OSError as exc:
+            return Response.error(f"清除失败: {exc}", 500)
+        _FNOS_CFG_CACHE = {}
+        _FNOS_CFG_STAMP = None
+        ws_client.invalidate_shared()
+        log.info("已清除 fnOS 账号凭据")
+        return Response.ok({"cleared": True})
+
+    async def h_settings_test(self, req: Request) -> Response:
+        """测试凭据是否可用。
+
+        ★ 优先复用已认证的共享会话：2FA 验证成功后共享会话已建立，
+          测试连接不该再新建 client 走密码登录（否则又报 2FA）。
+          保存凭据时会 invalidate_shared()，所以改了密码后仍会用新凭据重登。
+        """
+        from ..certs import ws_client
+
+        try:
+            cli = _fn_client(shared=True)
         except RuntimeError as exc:
             return Response.error(str(exc), 400)
         except ws_client.TwofaRequired:
             return Response.error(
-                "凭据有效，但该账号开启了双重验证。签发证书时需输入 2FA 验证码。",
+                "凭据有效，但该账号开启了双重验证，请在下方输入 2FA 验证码完成登录。",
                 200,
             )
         except ws_client.AccessCodeRequired:
@@ -872,14 +927,95 @@ class ApiApp:
         except ws_client.FnosWsError as exc:
             return Response.error(f"连接失败: {exc}", 502)
 
+        return Response.ok({
+            "ok": True,
+            "uid": cli.uid,
+            "admin": cli.admin,
+        })
+
+    async def h_settings_login(self, req: Request) -> Response:
+        """一步式：保存凭据 + 立即登录。
+
+        ★ 返回 {"ok":true, uid, admin} 表示登录成功；
+          抛 TwofaRequired 时前端展示验证码输入框，改调 /2fa 完成登录。
+          这样用户不必分别点「保存」「测试连接」两个按钮。
+        """
+        from ..certs import ws_client
+
+        data = req.json()
+        user = (data.get("user") or "").strip()
+        password = data.get("pass") or ""
+        ac = (data.get("access_code") or "").strip()
+        if not user or not password:
+            return Response.error("用户名和密码都必须填写", 400)
+
         try:
-            return Response.ok({
-                "ok": True,
-                "uid": cli.uid,
-                "admin": cli.admin,
-            })
-        finally:
-            cli.close()
+            _save_fn_cfg(user, password, ac)
+        except OSError as exc:
+            return Response.error(f"保存凭据失败: {exc}", 500)
+        ws_client.invalidate_shared()           # 凭据变了，旧会话失效
+
+        def _do():
+            # 用新保存的凭据建会话（不复用共享 client，因为刚 invalidate）
+            host, port, u, p, code = _fn_cred()
+            cli = ws_client.new_client(host, port, u, p, code)
+            # 登录成功：设为共享会话，后续所有操作复用
+            ws_client.set_shared_client(cli)
+            return {"uid": cli.uid, "admin": cli.admin}
+
+        try:
+            result = await asyncio.get_running_loop().run_in_executor(None, _do)
+            return Response.ok({"ok": True, **result})
+        except ws_client.TwofaRequired:
+            # 凭据已保存，返回明确提示让前端展示 2FA 输入框
+            return Response.error(
+                "凭据已保存。该账号开启了双重验证，请输入 6 位验证码完成登录。", 200)
+        except ws_client.AccessCodeRequired:
+            return Response.error("该 NAS 开启了访问码，请填写访问码", 401)
+        except ws_client.FnosWsError as exc:
+            return Response.error(f"登录失败: {exc}", 502)
+        except Exception as exc:               # noqa: BLE001
+            log.exception("一步式登录异常")
+            return Response.error(f"登录失败: {exc}", 400)
+
+    async def h_settings_2fa(self, req: Request) -> Response:
+        """2FA 验证：用验证码完成登录，并把已认证会话设为共享 client。
+
+        ★ fnOS 的 secret 绑定建立它的连接，浏览器无法借用；2FA 账号首次登录
+          必须现输验证码。这里验证成功后保留那条已认证连接，后续所有操作
+          （签发/续期/DDNS）都复用它，无需再输验证码。
+        """
+        from ..certs import ws_client
+
+        data = req.json()
+        code = (data.get("code") or "").strip()
+        if not code:
+            return Response.error("请填写 2FA 验证码", 400)
+
+        def _do():
+            host, port, user, password, ac = _fn_cred()
+            # 半登录：拿到 accessToken，不抛 TwofaRequired
+            cli = ws_client.new_client(
+                host, port, user, password, ac, allow_2fa_pending=True)
+            try:
+                if not getattr(cli, "access_token", ""):
+                    raise ws_client.FnosWsError("该账号未开启 2FA，无需验证")
+                cli.twofa_verify(code)
+                # 验证成功：把这条已认证连接设为共享会话
+                ws_client.set_shared_client(cli)
+                return {"uid": cli.uid, "admin": cli.admin}
+            except Exception:
+                cli.close()
+                raise
+
+        try:
+            result = await asyncio.get_running_loop().run_in_executor(None, _do)
+            return Response.ok({"ok": True, **result})
+        except ws_client.FnosWsError as exc:
+            return Response.error(f"2FA 验证失败: {exc}", 400)
+        except Exception as exc:               # noqa: BLE001
+            log.exception("2FA 验证异常")
+            return Response.error(f"2FA 验证失败: {exc}", 400)
 
     # ------------------------------------------------------------- 证书签发
 
@@ -903,27 +1039,17 @@ class ApiApp:
         ecc = bool(data.get("ecc"))
         desc = (data.get("desc") or "dnsrp").strip()[:64]
         ddns_id = data.get("ddns_id")
-        twofa = (data.get("twofa") or "").strip()
-
         # 签发是长任务，放到线程里跑，避免阻塞事件循环
         def _do_issue() -> dict[str, Any]:
-            cli = _fn_client(shared=False)   # 长任务（签发+轮询）用独立 client
-            try:
-                # ★ 只有账号确实开启了 2FA（connect 阶段拿到 accessToken）才需要验证码。
-                #   非 2FA 账号若表单残留验证码，twofa_verify 会因缺少 accessToken 报错，
-                #   导致正常签发被误阻断。
-                if twofa and getattr(cli, "access_token", ""):
-                    try:
-                        cli.twofa_verify(twofa)
-                    except ws_client.FnosWsError as exc:
-                        raise cert_mgr.CertError(f"2FA 验证失败: {exc}") from exc
-                return cert_mgr.issue_cert(
-                    cli, domains,
-                    email=email, ecc=ecc, desc=desc,
-                    ddns_id=int(ddns_id) if ddns_id else None,
-                )
-            finally:
-                cli.close()
+            # ★ 优先复用已认证的共享会话（2FA 账号在设置页验证成功后
+            #   set_shared_client 保存了它）。这样签发无需再输验证码。
+            #   非 2FA 账号共享会话是密码登录建立的，同样可复用。
+            cli = _fn_client(shared=True)
+            return cert_mgr.issue_cert(
+                cli, domains,
+                email=email, ecc=ecc, desc=desc,
+                ddns_id=int(ddns_id) if ddns_id else None,
+            )
 
         try:
             result = await asyncio.get_running_loop().run_in_executor(
@@ -931,7 +1057,8 @@ class ApiApp:
             )
             return Response.ok(result)
         except ws_client.TwofaRequired:
-            return Response.error("需要 2FA 验证码，请填写后重试", 401)
+            return Response.error(
+                "该账号开启了双重验证，请到「设置」页完成 2FA 验证后再签发", 401)
         except cert_mgr.CertError as exc:
             return Response.error(str(exc), 400)
         except ws_client.FnosWsError as exc:
